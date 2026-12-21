@@ -6067,6 +6067,72 @@ async function refreshAccountBackupToken(uid, options = {}) {
   return task;
 }
 
+/**
+ * [token-sync] 5.13 服务端采用 refresh token 一次性轮换：任何一次刷新都会让旧 token 作废。
+ * 若 WorkDaddy 与客户端各自持有不同 refresh token，双方会互相作废对方的凭证（客户端被强制登出 / 备份刷新 revoked）。
+ * 客户端生效登录文件始终持有最新凭证（客户端刷新后会写回），因此刷新备份账号前，
+ * 若该账号正是客户端当前登录账号，则优先采用客户端文件中的凭证作为刷新基准。
+ */
+function clientAuthFileSnapshot() {
+  let activeAuthFile = null;
+  try { activeAuthFile = currentAuthFile(); } catch (_) { return null; }
+  if (!activeAuthFile || !fs.existsSync(activeAuthFile)) return null;
+  let sourceText = '';
+  try { sourceText = fs.readFileSync(activeAuthFile, 'utf8'); } catch (_) { return null; }
+  let root = null;
+  try { root = wdCompatDecryptAuthJson(JSON.parse(sourceText)); } catch (_) { return null; }
+  if (!root || typeof root !== 'object') return null;
+  const clientUid = String(
+    (root.account && root.account.uid) ||
+    (Array.isArray(root.allAccounts) && (root.allAccounts.find((a) => a && a.lastLogin) || {}).uid) || ''
+  );
+  const auth = root.auth && typeof root.auth === 'object' ? root.auth : null;
+  const refreshToken = String(auth ? (auth.refreshToken || auth.refresh_token || '') : '');
+  if (!clientUid || !auth || !refreshToken) return null;
+  return { file: activeAuthFile, sourceText, root, uid: clientUid, auth, refreshToken };
+}
+
+function adoptClientAuthIfCurrent(uid, root) {
+  const snapshot = clientAuthFileSnapshot();
+  if (!snapshot || snapshot.uid !== String(uid)) return false;
+  const backupAuth = root && root.auth && typeof root.auth === 'object' ? root.auth : null;
+  if (!backupAuth) return false;
+  const backupRefresh = String(backupAuth.refreshToken || backupAuth.refresh_token || '');
+  if (!backupRefresh || snapshot.refreshToken === backupRefresh) return false;
+  root.auth = Object.assign({}, backupAuth, snapshot.auth);
+  log(`[token-refresh] 账号 ${uid} 采用客户端登录文件中的最新凭证作为刷新基准`);
+  return true;
+}
+
+/**
+ * [token-sync] 刷新成功并落盘备份后，若该账号是客户端当前登录账号，
+ * 把新凭证合并回客户端生效登录文件（按客户端原文件的明文/信封格式写回），
+ * 让客户端持有的 refresh token 始终有效，避免 confirmed_expiry 强制登出。
+ */
+function syncClientAuthFileAfterRefresh(uid, nextAuth) {
+  if (!nextAuth || typeof nextAuth !== 'object') return false;
+  const snapshot = clientAuthFileSnapshot();
+  if (!snapshot || snapshot.uid !== String(uid)) return false;
+  if (snapshot.refreshToken === String(nextAuth.refreshToken || nextAuth.refresh_token || '')) return true;
+  const mergedAuth = Object.assign({}, snapshot.auth, nextAuth);
+  const nextRoot = Object.assign({}, snapshot.root, { auth: mergedAuth });
+  try {
+    // 写入前保留一份原文件备份，便于异常时人工回滚。
+    try { fs.writeFileSync(`${snapshot.file}.pre-sync`, snapshot.sourceText, { mode: 0o600 }); } catch (_) {}
+    const stored = JSON.parse(snapshot.sourceText);
+    const output = wdCompatContainsEncryptedFields(stored) ? wdCompatEncryptAuthJson(nextRoot, stored) : nextRoot;
+    const tmp = `${snapshot.file}.tmp.sync.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(output, null, 2), { mode: 0o600, flag: 'wx' });
+    fs.renameSync(tmp, snapshot.file);
+    log(`[token-refresh] 已将账号 ${uid} 刷新后的新凭证同步回客户端登录文件`);
+    return true;
+  } catch (error) {
+    try { const tmp = `${snapshot.file}.tmp.sync.${process.pid}`; if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
+    log(`[token-refresh] 同步客户端登录文件失败: ${redactDiagnosticText(error && error.message || error, 200)}`);
+    return false;
+  }
+}
+
 function persistRefreshedAccount(uid, file, root, stored, sourceSignature, sourceText) {
   const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
   try {
@@ -6115,6 +6181,7 @@ async function performAccountTokenRefresh(uid, options) {
   }
   const auth = root && root.auth && typeof root.auth === 'object' ? root.auth : null;
   if (!auth) return { root, skipped: true, reason: 'no-auth' };
+  adoptClientAuthIfCurrent(uid, root); // [token-sync] 客户端登录账号优先用客户端文件里的最新凭证
   const now = Date.now();
   const persisted = persistedTokenRefreshState(uid, sourceSignature);
   const authLastRefreshTime = normalizeTokenTimestamp(auth.lastRefreshTime) || 0;
@@ -6143,7 +6210,9 @@ async function performAccountTokenRefresh(uid, options) {
   }
   const nextRoot = Object.assign({}, root, { auth: result.auth });
   backupAuthRuntimeCache.set(uid, { signature: sourceSignature, root: nextRoot, pendingPersistence: true });
-  return persistRefreshedAccount(uid, file, nextRoot, stored, sourceSignature, sourceText);
+  const persistedResult = persistRefreshedAccount(uid, file, nextRoot, stored, sourceSignature, sourceText);
+  if (persistedResult.persisted) syncClientAuthFileAfterRefresh(uid, result.auth); // [token-sync] 新凭证回写客户端，避免 confirmed_expiry 强制登出
+  return persistedResult;
 }
 
 /**

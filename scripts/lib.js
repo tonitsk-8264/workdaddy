@@ -2019,7 +2019,7 @@ function deleteAccount(dataDir, uid, log = () => {}) {
 }
 
 /** 切换登录账号：把备份文件复制回登录信息文件（先校验 uid 匹配） */
-function switchTo(dataDir, uid, log = () => {}) {
+async function switchTo(dataDir, uid, log = () => {}) {
   if (!ACTIVE_PROFILE.capabilities.accounts) throw new Error(`${ACTIVE_PROFILE.name} 暂不支持账号切换`);
   migrateLegacyDataDir(dataDir, log);
   migrateAccountIdentities(dataDir);
@@ -2038,9 +2038,46 @@ function switchTo(dataDir, uid, log = () => {}) {
   }
   const target = resolveAuthTarget(dataDir, uid, json);
   if (!target) throw new Error('未找到该账号已记录的登录文件名，拒绝猜测写入目标');
+  // [token-sync] 5.13 服务端对 refresh token 一次性轮换，备份只是上次快照：
+  // 客户端运行中自行刷新后，快照里的旧 refreshToken 已被服务端作废，直接写入
+  // 会让客户端 confirmed_expiry 强制登出（表现为每次切换都要求重新扫码登录）。
+  // 因此写入前先预刷新凭证，让客户端拿到当前有效的新 token；目标账号若正是
+  // 客户端当前登录账号，优先用客户端文件里的最新凭证做刷新基准。
+  let outRaw = raw;
+  try {
+    const baseAuth = json.auth && typeof json.auth === 'object' ? json.auth : null;
+    const backupRefresh = String(baseAuth && (baseAuth.refreshToken || baseAuth.refresh_token) || '');
+    if (baseAuth && backupRefresh) {
+      let clientAuth = null;
+      try {
+        const curJson = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(target, 'utf8')));
+        const cand = curJson.auth && typeof curJson.auth === 'object' ? curJson.auth : null;
+        const candRefresh = String(cand && (cand.refreshToken || cand.refresh_token) || '');
+        if (String(curJson.account && curJson.account.uid || '') === String(uid) && cand && candRefresh && candRefresh !== backupRefresh) {
+          clientAuth = cand; // 客户端文件里该账号的凭证更新（客户端自行刷新过）
+        }
+      } catch (_) {}
+      const authToRefresh = clientAuth ? Object.assign({}, baseAuth, clientAuth) : baseAuth;
+      const refreshed = await require('./token-refresh.js').refreshAuthToken(authToRefresh, {
+        apiHost: ACTIVE_PROFILE.apiHost, fetchImpl: globalThis.fetch, now: Date.now(),
+      });
+      if (refreshed.ok) {
+        const stored = JSON.parse(raw);
+        const nextJson = Object.assign({}, json, { auth: refreshed.auth });
+        const output = wdCompatContainsEncryptedFields(stored) ? wdCompatEncryptAuthJson(nextJson, stored) : nextJson;
+        outRaw = JSON.stringify(output, null, 2);
+        try { fs.writeFileSync(src, outRaw, { mode: 0o600 }); } catch (_) {} // 备份同步保鲜
+        log('[switch] 已预刷新账号凭证，客户端可直接续用，无需重新登录');
+      } else {
+        log(`[switch] 备份凭证预刷新失败(${String(refreshed.error || '').slice(0, 120)})，按原快照写入；切换后若要求重新登录属凭证已作废`);
+      }
+    }
+  } catch (e) {
+    log(`[switch] 凭证预刷新异常(${String(e && e.message || e).slice(0, 120)})，按原快照写入`);
+  }
   const tmp = target + '.wbswitch.tmp';
   try {
-    fs.writeFileSync(tmp, raw, { mode: 0o600 });
+    fs.writeFileSync(tmp, outRaw, { mode: 0o600 });
     fs.renameSync(tmp, target);
     fs.chmodSync(target, 0o600);
   } catch (e) {
@@ -2061,7 +2098,7 @@ function switchTo(dataDir, uid, log = () => {}) {
     const tmpQ = authBridge.replace(/"/g, '\\"');
     try {
       // 1) 本进程写 bridge（数据目录可写）
-      fs.writeFileSync(bridge, raw, { mode: 0o600 });
+      fs.writeFileSync(bridge, outRaw, { mode: 0o600 });
       // 2) osascript 委托：bridge -> auth 目录
       const script = `do shell script "cp \\"${bridgeQ}\\" \\"${tmpQ}\\" && mv \\"${tmpQ}\\" \\"${authQ}\\" && chmod 600 \\"${authQ}\\" && rm -f \\"${bridgeQ}\\" && echo OK"`;
       const { execFileSync } = require('child_process');

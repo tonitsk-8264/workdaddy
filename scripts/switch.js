@@ -14,8 +14,9 @@ if (!uid) {
   process.exit(2);
 }
 
+(async () => {
 try {
-  const acct = switchTo(defaultDataDir(), uid);
+  const acct = await switchTo(defaultDataDir(), uid, (msg) => console.error(msg));
   console.log(
     JSON.stringify({
       ok: true,
@@ -29,3 +30,5 @@ try {
   console.error('切换失败: ' + e.message);
   process.exit(1);
 }
+})();
+
