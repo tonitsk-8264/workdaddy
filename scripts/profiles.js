@@ -62,7 +62,10 @@ const PROFILES = {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', packageName: 'WorkDaddy', region: 'cn', kind: 'workbuddy', mode: 'agents',
     appPath: appPath('WorkBuddy'),
     dataRoot: path.join(home, '.workbuddy'),
-    authFile: path.join(extensionAuth, 'workbuddy-desktop.info'),
+    // WorkBuddy 5.13.x migrated auth to <dataRoot>/auth on 2026-12-14
+    // (.migrated marker: result "copied"). The legacy
+    // %LOCALAPPDATA%\CodeBuddyExtension path is no longer read at startup.
+    authFile: path.join(home, '.workbuddy', 'auth', 'workbuddy-desktop.info'),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
     // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
